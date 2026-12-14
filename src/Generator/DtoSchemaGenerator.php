@@ -40,6 +40,16 @@ final class DtoSchemaGenerator
      */
     private array $processingStack = [];
 
+    /**
+     * @var array<string, string> Schema name per canonical class name
+     */
+    private array $schemaNames = [];
+
+    /**
+     * @var array<string, true> Schema names already assigned
+     */
+    private array $usedSchemaNames = [];
+
     public function __construct(?TypeResolver $typeResolver = null, ?ConstraintExtractor $constraintExtractor = null)
     {
         $this->typeResolver = $typeResolver ?? new TypeResolver();
@@ -109,12 +119,49 @@ final class DtoSchemaGenerator
 
     /**
      * Get schema name from DTO class
+     *
+     * The first class with a given short name gets the short name. A later
+     * class with the same short name gets its fully qualified name with dots
+     * as separators, so the two schemas never overwrite each other. A name
+     * still taken (a global-namespace class has no namespace) gets "_2", "_3", ...
      */
     public function getSchemaName(string $dtoClass): string
     {
-        $parts = explode('\\', $dtoClass);
+        $canonical = $this->canonicalClassName($dtoClass);
 
-        return end($parts);
+        if (isset($this->schemaNames[$canonical])) {
+            return $this->schemaNames[$canonical];
+        }
+
+        $parts = explode('\\', $canonical);
+        $name = end($parts);
+
+        if (isset($this->usedSchemaNames[$name])) {
+            $name = str_replace('\\', '.', $canonical);
+        }
+
+        // A global-namespace class has no namespace to tell it apart
+        $base = $name;
+
+        for ($suffix = 2; isset($this->usedSchemaNames[$name]); $suffix += 1) {
+            $name = $base . '_' . $suffix;
+        }
+
+        $this->schemaNames[$canonical] = $name;
+        $this->usedSchemaNames[$name] = true;
+
+        return $name;
+    }
+
+    private function canonicalClassName(string $dtoClass): string
+    {
+        $className = ltrim($dtoClass, '\\');
+
+        if (class_exists($className) || interface_exists($className) || enum_exists($className)) {
+            return (new ReflectionClass($className))->getName();
+        }
+
+        return $className;
     }
 
     /**
@@ -218,5 +265,7 @@ final class DtoSchemaGenerator
     {
         $this->schemaCache = [];
         $this->processingStack = [];
+        $this->schemaNames = [];
+        $this->usedSchemaNames = [];
     }
 }

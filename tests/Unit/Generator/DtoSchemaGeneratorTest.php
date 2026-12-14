@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace MethorZ\OpenApi\Tests\Unit\Generator;
 
 use MethorZ\OpenApi\Generator\DtoSchemaGenerator;
+use MethorZ\OpenApi\Tests\Fixtures\AddressDto;
+use MethorZ\OpenApi\Tests\Fixtures\Billing\AddressDto as BillingAddressDto;
+use MethorZ\OpenApi\Tests\Fixtures\ComplexDto;
 use MethorZ\OpenApi\Tests\Fixtures\ExampleDto;
 use PHPUnit\Framework\TestCase;
 
@@ -138,6 +141,67 @@ final class DtoSchemaGeneratorTest extends TestCase
         $name = $this->generator->getSchemaName(ExampleDto::class);
 
         $this->assertEquals('ExampleDto', $name);
+    }
+
+    public function testDtosWithTheSameShortNameGetDistinctSchemas(): void
+    {
+        $this->generator->generate(AddressDto::class);
+        $this->generator->generate(BillingAddressDto::class);
+
+        $first = $this->generator->getSchemaName(AddressDto::class);
+        $second = $this->generator->getSchemaName(BillingAddressDto::class);
+        $schemas = $this->generator->getAllSchemas();
+
+        $this->assertSame('AddressDto', $first);
+        $this->assertSame('MethorZ.OpenApi.Tests.Fixtures.Billing.AddressDto', $second);
+        $this->assertCount(2, $schemas);
+        $this->assertIsArray($schemas[$first]['properties']);
+        $this->assertArrayHasKey('street', $schemas[$first]['properties']);
+        $this->assertIsArray($schemas[$second]['properties']);
+        $this->assertArrayHasKey('iban', $schemas[$second]['properties']);
+    }
+
+    public function testSchemaNameIsStableAndIgnoresALeadingBackslash(): void
+    {
+        $this->generator->getSchemaName(AddressDto::class);
+        $second = $this->generator->getSchemaName('\\' . BillingAddressDto::class);
+
+        $this->assertSame($second, $this->generator->getSchemaName(BillingAddressDto::class));
+        $this->assertSame('AddressDto', $this->generator->getSchemaName('\\' . AddressDto::class));
+    }
+
+    public function testGlobalClassWithAClaimedShortNameGetsADistinctSchema(): void
+    {
+        require_once __DIR__ . '/../../Fixtures/GlobalNamespace/AddressDto.php';
+
+        $this->generator->generate(AddressDto::class);
+        $this->generator->generate('\\AddressDto');
+
+        $namespaced = $this->generator->getSchemaName(AddressDto::class);
+        $global = $this->generator->getSchemaName('AddressDto');
+        $schemas = $this->generator->getAllSchemas();
+
+        $this->assertSame('AddressDto', $namespaced);
+        $this->assertNotSame($namespaced, $global);
+        $this->assertCount(2, $schemas);
+        $this->assertIsArray($schemas[$global]['properties']);
+        $this->assertArrayHasKey('postcode', $schemas[$global]['properties']);
+    }
+
+    public function testShortDocTypeNameResolvesInTheDeclaringNamespaceBeforeTheGlobalOne(): void
+    {
+        require_once __DIR__ . '/../../Fixtures/GlobalNamespace/AddressDto.php';
+
+        $schema = $this->generator->generate(ComplexDto::class);
+
+        $this->assertIsArray($schema['properties']);
+        $this->assertIsArray($schema['properties']['addresses']);
+        $this->assertSame(
+            ['$ref' => '#/components/schemas/AddressDto'],
+            $schema['properties']['addresses']['items'],
+        );
+        $this->assertSame('AddressDto', $this->generator->getSchemaName(AddressDto::class));
+        $this->assertSame('AddressDto_2', $this->generator->getSchemaName('AddressDto'));
     }
 
     public function testReturnsEmptyArrayForNonExistentClass(): void

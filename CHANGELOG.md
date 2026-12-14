@@ -13,6 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OpenAPI security scheme generation
 - Request/response examples generation
 
+## [1.2.0] - 2026-12-14
+
+### Fixed
+- DTOs with the same short class name no longer overwrite each other's schema in `components/schemas`. The first DTO keeps the short name; a later one with the same short name gets its fully qualified class name with dots (`App.Billing.AddressDto`), and every `$ref` to it uses that name. A global-namespace class whose name is already taken gets a numeric suffix (`AddressDto_2`). A leading backslash in a class name no longer creates a separate schema name.
+- A short class name in an `@param array<Type>` tag resolves in the DTO's namespace first, so a loaded global class with the same short name no longer replaces it.
+
+### Changed
+- PHP requirement raised to `~8.4.28 || ~8.5.13 || ~8.6.0` (8.4.28 and 8.5.13 are security releases). PHP 8.6 is now supported.
+- Updated dependencies: symfony/console ^7.4.23 || ^8.1.11, symfony/yaml ^7.4.23 || ^8.1.11; development: symfony/validator ^7.4.23 || ^8.1.11, phpunit/phpunit ^13.5, phpstan/phpstan ^2.4, slevomat/coding-standard ^8.32, squizlabs/php_codesniffer ^4.0.4.
+- CI tests PHP 8.4.28, 8.5.13 and 8.6.0.
+
 ## [1.1.0] - 2026-10-22
 
 ### Changed

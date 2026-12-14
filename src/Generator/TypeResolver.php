@@ -66,15 +66,8 @@ final readonly class TypeResolver
             $values[] = $enumInstance->value;
         }
 
-        // Default
-        $openApiType = 'string';
-
-        if ($backingType instanceof ReflectionNamedType) {
-            $openApiType = $this->mapPhpTypeToOpenApi($backingType->getName());
-        }
-
         return [
-            'type' => $openApiType,
+            'type' => $this->mapPhpTypeToOpenApi($backingType->getName()),
             'enum' => $values,
         ];
     }
@@ -201,9 +194,11 @@ final readonly class TypeResolver
             // Clean up the type (remove leading backslash if present)
             $itemType = ltrim($matches[1], '\\');
 
-            // If it's a short class name, try to resolve it with the current namespace
+            // An unqualified name refers to the declaring class's namespace
+            // first, as in PHP, so that a loaded global class of the same
+            // short name does not shadow it
             if (
-                !class_exists($itemType) && !enum_exists($itemType) && !in_array(
+                !str_contains($matches[1], '\\') && !in_array(
                     $itemType,
                     ['string', 'int', 'float', 'bool', 'mixed'],
                     true,
@@ -212,7 +207,7 @@ final readonly class TypeResolver
                 $namespace = $class->getNamespaceName();
                 $fullType = $namespace . '\\' . $itemType;
 
-                if (class_exists($fullType) || enum_exists($fullType)) {
+                if ($namespace !== '' && (class_exists($fullType) || enum_exists($fullType))) {
                     return $fullType;
                 }
             }
