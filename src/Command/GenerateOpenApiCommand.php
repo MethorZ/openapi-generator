@@ -6,32 +6,41 @@ namespace MethorZ\OpenApi\Command;
 
 use MethorZ\OpenApi\Analyzer\HandlerAnalyzer;
 use MethorZ\OpenApi\Config\OpenApiConfig;
+use MethorZ\OpenApi\Generator\DtoFinder;
 use MethorZ\OpenApi\Generator\DtoSchemaGenerator;
 use MethorZ\OpenApi\Generator\RouteScanner;
 use Psr\Container\ContainerInterface;
-use RecursiveDirectoryIterator;
-use RecursiveIteratorIterator;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputArgument;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
-use Symfony\Component\Yaml\Yaml;
 use Throwable;
 
-use function file_get_contents;
-use function file_put_contents;
-use function json_encode;
-use function preg_match;
+use function array_filter;
+use function array_values;
+use function count;
+use function end;
+use function explode;
+use function is_array;
+use function is_bool;
+use function is_dir;
+use function is_string;
 use function sprintf;
 
 /**
  * Generates OpenAPI specification from routes and DTOs
+ *
+ * Output path, JSON generation and DTO directories come from the command options,
+ * then from the configuration file, then from the built-in defaults of OpenApiConfig.
+ * Relative paths are relative to the working directory.
  */
 final class GenerateOpenApiCommand extends Command
 {
     public function __construct(
         private readonly ContainerInterface $container,
+        private readonly DtoFinder $dtoFinder = new DtoFinder(),
+        private readonly SpecFileWriter $specFileWriter = new SpecFileWriter(),
     ) {
         parent::__construct();
     }
@@ -50,14 +59,15 @@ final class GenerateOpenApiCommand extends Command
                 'output',
                 'o',
                 InputOption::VALUE_REQUIRED,
-                'Output path for OpenAPI specification',
-                'docs/openapi.yaml',
+                'Output path for OpenAPI specification '
+                . '(default: outputPath of the configuration file, else docs/openapi.yaml)',
             )
             ->addOption(
                 'json',
                 'j',
-                InputOption::VALUE_NONE,
-                'Also generate JSON output',
+                InputOption::VALUE_NONE | InputOption::VALUE_NEGATABLE,
+                'Also generate JSON output; --no-json skips it '
+                . '(default: generateJson of the configuration file, else on)',
             )
             ->addOption(
                 'title',
@@ -65,71 +75,34 @@ final class GenerateOpenApiCommand extends Command
                 InputOption::VALUE_REQUIRED,
                 'API title',
             )
+            // No shortcut: -v and -V belong to the console application (--verbose, --version)
             ->addOption(
-                'version',
-                'v',
+                'api-version',
+                null,
                 InputOption::VALUE_REQUIRED,
                 'API version',
+            )
+            ->addOption(
+                'dto-path',
+                null,
+                InputOption::VALUE_REQUIRED | InputOption::VALUE_IS_ARRAY,
+                'Directory scanned for *Request.php and *Response.php DTOs '
+                . '(repeatable; default: dtoPaths of the configuration file, else src)',
             );
     }
 
-    // phpcs:ignore Generic.Metrics.CyclomaticComplexity.MaxExceeded -- Command naturally has many branches
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
-        $output->writeln('<info>🚀 Starting OpenAPI generation...</info>');
+        $output->writeln('<info>Starting OpenAPI generation...</info>');
         $output->writeln('');
 
-        // Load OpenAPI configuration
-        $configFile = $input->getArgument('config');
-        $openapiConfig = $configFile !== null && is_string($configFile)
-            ? OpenApiConfig::fromYamlFile($configFile)
-            : OpenApiConfig::default();
-
-        // Override with CLI options
-        $info = $openapiConfig->info;
-        $titleOption = $input->getOption('title');
-
-        if ($titleOption !== null && is_string($titleOption)) {
-            $info['title'] = $titleOption;
-        }
-
-        $versionOption = $input->getOption('version');
-
-        if ($versionOption !== null && is_string($versionOption)) {
-            $info['version'] = $versionOption;
-        }
-
-        $outputOption = $input->getOption('output');
-        /** @var string $outputPath */
-        $outputPath = is_string($outputOption)
-            ? $outputOption
-            : $openapiConfig->outputPath;
-
-        /** @var bool $generateJson */
-        $generateJson = (bool) $input->getOption('json') || $openapiConfig->generateJson;
-
-        // Reconstruct config with overrides
-        $infoChanged = $info !== $openapiConfig->info;
-        $pathChanged = $outputPath !== $openapiConfig->outputPath;
-        $jsonChanged = $generateJson !== $openapiConfig->generateJson;
-
-        if ($infoChanged || $pathChanged || $jsonChanged) {
-            $openapiConfig = new OpenApiConfig(
-                info: $info,
-                servers: $openapiConfig->servers,
-                securitySchemes: $openapiConfig->securitySchemes,
-                tags: $openapiConfig->tags,
-                security: $openapiConfig->security,
-                outputPath: $outputPath,
-                generateJson: $generateJson,
-            );
-        }
+        $openapiConfig = $this->resolveConfig($input);
 
         // Get application config from container
         $config = $this->container->get('config');
 
         if (!is_array($config)) {
-            $output->writeln('<error>❌ Could not load application config</error>');
+            $output->writeln('<error>Could not load application config</error>');
 
             return Command::FAILURE;
         }
@@ -139,26 +112,109 @@ final class GenerateOpenApiCommand extends Command
         $schemaGenerator = new DtoSchemaGenerator();
         $routeScanner = new RouteScanner($config, $handlerAnalyzer, $schemaGenerator);
 
-        // Step 1: Scan routes
-        $output->writeln('<info>📍 Scanning routes from configuration...</info>');
+        // Step 1: Scan routes (registers the schemas of the request and response DTOs of every route)
+        $output->writeln('<info>Scanning routes from configuration...</info>');
         $paths = $routeScanner->scanRoutes();
         $output->writeln(sprintf('<comment>   Found %d unique paths</comment>', count($paths)));
 
-        // Step 2: Find and generate DTO schemas
-        $output->writeln('<info>📦 Scanning DTOs...</info>');
-        $dtoClasses = $this->findAllDtos('src');
+        // Step 2: Generate schemas for the DTOs found on disk (nested DTOs are registered along the way)
+        $output->writeln('<info>Scanning DTOs...</info>');
+        $failedDtos = $this->generateDtoSchemas($openapiConfig->dtoPaths, $schemaGenerator, $output);
+        $schemas = $schemaGenerator->getAllSchemas();
+        $output->writeln(sprintf('<comment>   Generated %d schemas</comment>', count($schemas)));
 
-        $schemas = [];
+        // Step 3: Build OpenAPI spec
+        $output->writeln('<info>Building OpenAPI specification...</info>');
 
-        foreach ($dtoClasses as $dtoClass) {
+        $openApiSpec = $openapiConfig->buildSpecification($paths, $schemas);
+
+        // Step 4: Write output files
+        $output->writeln('<info>Writing output files...</info>');
+
+        try {
+            $writtenFiles = $this->specFileWriter->write(
+                $openApiSpec,
+                $openapiConfig->outputPath,
+                $openapiConfig->generateJson,
+            );
+        } catch (Throwable $e) {
+            $output->writeln(sprintf('<error>   Failed to write files: %s</error>', $e->getMessage()));
+
+            return Command::FAILURE;
+        }
+
+        foreach ($writtenFiles as $writtenFile) {
+            $output->writeln(sprintf('<comment>   Wrote %s</comment>', $writtenFile));
+        }
+
+        $output->writeln('');
+
+        if ($failedDtos > 0) {
+            $output->writeln(sprintf(
+                '<error>OpenAPI specification written, but %d DTO schema(s) could not be generated.</error>',
+                $failedDtos,
+            ));
+
+            return Command::FAILURE;
+        }
+
+        $output->writeln('<info>OpenAPI specification generated successfully!</info>');
+
+        return Command::SUCCESS;
+    }
+
+    /**
+     * Load the configuration file and apply the command options on top of it
+     */
+    private function resolveConfig(InputInterface $input): OpenApiConfig
+    {
+        $configFile = $input->getArgument('config');
+        $openapiConfig = $configFile !== null && is_string($configFile)
+            ? OpenApiConfig::fromYamlFile($configFile)
+            : OpenApiConfig::default();
+
+        // Options default to null so that the configuration file is used when they are not given
+        $title = $input->getOption('title');
+        $version = $input->getOption('api-version');
+        $outputPath = $input->getOption('output');
+        $json = $input->getOption('json');
+        $dtoPaths = $input->getOption('dto-path');
+
+        return $openapiConfig->withOverrides(
+            title: is_string($title) ? $title : null,
+            version: is_string($version) ? $version : null,
+            outputPath: is_string($outputPath) && $outputPath !== '' ? $outputPath : null,
+            generateJson: is_bool($json) ? $json : null,
+            dtoPaths: is_array($dtoPaths) ? array_values(array_filter($dtoPaths, is_string(...))) : [],
+        );
+    }
+
+    /**
+     * Generate the schemas of all DTOs found in the given directories
+     *
+     * Reports every failing DTO and keeps going.
+     *
+     * @param array<int, string> $directories
+     * @return int Number of DTOs whose schema could not be generated
+     */
+    private function generateDtoSchemas(
+        array $directories,
+        DtoSchemaGenerator $schemaGenerator,
+        OutputInterface $output,
+    ): int {
+        $failed = 0;
+
+        foreach ($directories as $directory) {
+            if (!is_dir($directory)) {
+                $output->writeln(sprintf('<comment>   DTO path not found: %s</comment>', $directory));
+            }
+        }
+
+        foreach ($this->dtoFinder->find($directories) as $dtoClass) {
             try {
-                $schema = $schemaGenerator->generate($dtoClass);
-
-                if (!empty($schema)) {
-                    $schemaName = $schemaGenerator->getSchemaName($dtoClass);
-                    $schemas[$schemaName] = $schema;
-                }
+                $schemaGenerator->generate($dtoClass);
             } catch (Throwable $e) {
+                $failed += 1;
                 $output->writeln(sprintf(
                     '<error>   Failed to generate schema for %s: %s</error>',
                     $this->getShortClassName($dtoClass),
@@ -167,135 +223,7 @@ final class GenerateOpenApiCommand extends Command
             }
         }
 
-        $output->writeln(sprintf('<comment>   Generated %d schemas</comment>', count($schemas)));
-
-        // Step 3: Build OpenAPI spec
-        $output->writeln('<info>📝 Building OpenAPI specification...</info>');
-
-        $openApiSpec = [
-            'openapi' => '3.0.0',
-            'info' => $openapiConfig->info,
-            'servers' => $openapiConfig->servers,
-            'paths' => $paths,
-            'components' => [
-                'schemas' => $schemas,
-            ],
-        ];
-
-        // Add security schemes if configured
-        if (! empty($openapiConfig->securitySchemes)) {
-            $openApiSpec['components']['securitySchemes'] = $openapiConfig->securitySchemes;
-        }
-
-        // Add global security if configured
-        if (! empty($openapiConfig->security)) {
-            $openApiSpec['security'] = $openapiConfig->security;
-        }
-
-        // Add tags if configured
-        if (! empty($openapiConfig->tags)) {
-            $openApiSpec['tags'] = $openapiConfig->tags;
-        }
-
-        // Step 4: Write output files
-        $output->writeln('<info>💾 Writing output files...</info>');
-
-        try {
-            $yaml = Yaml::dump($openApiSpec, 20, 2);
-
-            // Create output directory if it doesn't exist
-            $outputDir = dirname($openapiConfig->outputPath);
-
-            if (! is_dir($outputDir)) {
-                mkdir($outputDir, 0755, true);
-            }
-
-            file_put_contents($openapiConfig->outputPath, $yaml);
-            $output->writeln(sprintf('<comment>   ✓ %s</comment>', $openapiConfig->outputPath));
-
-            // Generate JSON if configured
-            if ($openapiConfig->generateJson) {
-                $json = json_encode($openApiSpec, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
-                $jsonPath = str_replace('.yaml', '.json', $openapiConfig->outputPath);
-                file_put_contents($jsonPath, $json);
-                $output->writeln(sprintf('<comment>   ✓ %s</comment>', $jsonPath));
-            }
-        } catch (Throwable $e) {
-            $output->writeln(sprintf('<error>   Failed to write files: %s</error>', $e->getMessage()));
-
-            return Command::FAILURE;
-        }
-
-        $output->writeln('');
-        $output->writeln('<info>✅ OpenAPI specification generated successfully!</info>');
-
-        return Command::SUCCESS;
-    }
-
-    /**
-     * Find all DTO classes in the source directory
-     *
-     * @return array<int, string>
-     */
-    private function findAllDtos(string $directory): array
-    {
-        $dtoClasses = [];
-
-        if (!is_dir($directory)) {
-            return $dtoClasses;
-        }
-
-        $iterator = new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator($directory),
-        );
-
-        /** @var \SplFileInfo $file */
-        foreach ($iterator as $file) {
-            if (!$file->isFile() || $file->getExtension() !== 'php') {
-                continue;
-            }
-
-            $filename = $file->getFilename();
-
-            // Look for Request and Response files
-            if (!str_ends_with($filename, 'Request.php') && !str_ends_with($filename, 'Response.php')) {
-                continue;
-            }
-
-            $className = $this->extractClassNameFromFile($file->getPathname());
-
-            if ($className && class_exists($className)) {
-                $dtoClasses[] = $className;
-            }
-        }
-
-        return $dtoClasses;
-    }
-
-    /**
-     * Extract fully qualified class name from PHP file
-     */
-    private function extractClassNameFromFile(string $filePath): ?string
-    {
-        $content = file_get_contents($filePath);
-
-        if ($content === false) {
-            return null;
-        }
-
-        // Extract namespace
-        if (!preg_match('/namespace\s+([^;]+);/', $content, $namespaceMatch)) {
-            return null;
-        }
-
-        $namespace = $namespaceMatch[1];
-
-        // Extract class name
-        if (!preg_match('/class\s+(\w+)/', $content, $classMatch)) {
-            return null;
-        }
-
-        return $namespace . '\\' . $classMatch[1];
+        return $failed;
     }
 
     private function getShortClassName(string $fullClassName): string

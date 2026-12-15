@@ -36,6 +36,9 @@
         "squizlabs/php_codesniffer": "^4.0.4",
         "symfony/validator": "^7.4.23 || ^8.1.11"
     },
+    "suggest": {
+        "symfony/validator": "Needed when your DTOs use Symfony Validator attributes (#[Assert\\...]); the generator reads them as schema constraints"
+    },
     "autoload": {
         "psr-4": {
             "MethorZ\\OpenApi\\": "src/"

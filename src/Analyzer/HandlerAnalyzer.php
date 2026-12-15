@@ -10,6 +10,8 @@ use ReflectionNamedType;
 
 /**
  * Analyzes handler classes to extract request and response DTOs
+ *
+ * Only the __invoke() method is analyzed; handlers without it yield no DTOs.
  */
 final class HandlerAnalyzer
 {

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MethorZ\OpenApi\Generator;
 
+use DateTimeInterface;
 use ReflectionClass;
 use ReflectionEnum;
 use ReflectionNamedType;
@@ -30,6 +31,24 @@ final readonly class TypeResolver
             'array' => 'array',
             default => 'string',
         };
+    }
+
+    /**
+     * Check if a PHP type is DateTimeInterface or one of its implementations
+     */
+    public function isDateTimeType(string $phpType): bool
+    {
+        return is_a($phpType, DateTimeInterface::class, true);
+    }
+
+    /**
+     * Generate schema for DateTimeInterface and its implementations
+     *
+     * @return array<string, mixed>
+     */
+    public function generateDateTimeSchema(): array
+    {
+        return ['type' => 'string', 'format' => 'date-time'];
     }
 
     /**
@@ -75,7 +94,7 @@ final readonly class TypeResolver
     /**
      * Generate schema for array with optional item type from PHPDoc
      *
-     * @param callable(string): string $getSchemaName Callback to get schema name for DTO
+     * @param callable(string): string $getSchemaName Callback to register a DTO and get its schema name
      * @return array<string, mixed>
      */
     public function generateArraySchema(ReflectionProperty $property, callable $getSchemaName): array
@@ -88,6 +107,8 @@ final readonly class TypeResolver
         if ($itemType !== null) {
             if (enum_exists($itemType)) {
                 $schema['items'] = $this->generateEnumSchema($itemType);
+            } elseif ($this->isDateTimeType($itemType)) {
+                $schema['items'] = $this->generateDateTimeSchema();
             } elseif (class_exists($itemType)) {
                 $schema['items'] = [
                     '$ref' => '#/components/schemas/' . $getSchemaName($itemType),
@@ -103,7 +124,7 @@ final readonly class TypeResolver
     /**
      * Generate schema for union type
      *
-     * @param callable(string): string $getSchemaName Callback to get schema name for DTO
+     * @param callable(string): string $getSchemaName Callback to register a DTO and get its schema name
      * @return array<string, mixed>
      */
     public function generateUnionTypeSchema(ReflectionUnionType $unionType, callable $getSchemaName): array
@@ -124,6 +145,8 @@ final readonly class TypeResolver
 
             if (enum_exists($typeName)) {
                 $types[] = $this->generateEnumSchema($typeName);
+            } elseif ($this->isDateTimeType($typeName)) {
+                $types[] = $this->generateDateTimeSchema();
             } elseif (class_exists($typeName)) {
                 $types[] = [
                     '$ref' => '#/components/schemas/' . $getSchemaName($typeName),
@@ -143,7 +166,7 @@ final readonly class TypeResolver
     /**
      * Extract array item type from PHPDoc
      *
-     * Supports: @param array<Type> and @param array<int, Type>
+     * Supports: @param array<Type>, @param array<int, Type>, @param list<Type> and @param Type[]
      */
     private function extractArrayItemType(ReflectionProperty $property): ?string
     {
@@ -184,11 +207,11 @@ final readonly class TypeResolver
         string $propertyName,
         ReflectionClass $class,
     ): ?string {
-        // Match: @param array<Type> or @param array<int, Type> $propertyName
-        $pattern = '/@param\s+array<(?:(?:int|string),\s*)?\\\\?([a-zA-Z_][a-zA-Z0-9_\\\\]*?)>\s+\$' . preg_quote(
-            $propertyName,
-            '/',
-        ) . '/';
+        // Match: @param array<Type>, array<int, Type>, list<Type> or Type[] followed by $propertyName.
+        // The branch reset group (?| ... ) puts the item type into group 1 for every notation.
+        $itemTypePattern = '\\\\?([a-zA-Z_][a-zA-Z0-9_\\\\]*?)';
+        $pattern = '/@param\s+(?|array<(?:(?:int|string),\s*)?' . $itemTypePattern . '>|list<' . $itemTypePattern
+            . '>|' . $itemTypePattern . '\[\])\s+\$' . preg_quote($propertyName, '/') . '\b/';
 
         if (preg_match($pattern, $docComment, $matches) === 1) {
             // Clean up the type (remove leading backslash if present)

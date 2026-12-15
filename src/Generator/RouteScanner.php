@@ -8,6 +8,10 @@ use MethorZ\OpenApi\Analyzer\HandlerAnalyzer;
 
 /**
  * Scans application routes and generates OpenAPI paths
+ *
+ * Route regexes are removed from the path keys: "/items/{id:\d+}" becomes
+ * "/items/{id}" and the regex becomes the "pattern" of the path parameter.
+ * Handler and request DTO are read from the handler's __invoke() method only.
  */
 final readonly class RouteScanner
 {
@@ -18,6 +22,7 @@ final readonly class RouteScanner
         private array $config,
         private HandlerAnalyzer $handlerAnalyzer,
         private DtoSchemaGenerator $schemaGenerator,
+        private RoutePathParser $pathParser = new RoutePathParser(),
     ) {
     }
 
@@ -45,15 +50,75 @@ final readonly class RouteScanner
             $operations = $this->generateOperations($route);
 
             if (!empty($operations)) {
-                if (!isset($paths[$pathValue])) {
-                    $paths[$pathValue] = [];
+                $pathKey = $this->pathParser->parse($pathValue)['path'];
+
+                if (!isset($paths[$pathKey])) {
+                    $paths[$pathKey] = [];
                 }
 
-                $paths[$pathValue] = array_merge($paths[$pathValue], $operations);
+                $paths[$pathKey] = array_merge($paths[$pathKey], $operations);
+            }
+        }
+
+        return $this->makeOperationIdsUnique($paths);
+    }
+
+    /**
+     * Make every operationId unique within the document
+     *
+     * A handler that serves several methods or paths yields the same id for each
+     * operation. Those ids get the HTTP method appended (thingGet, thingPost);
+     * ids that still collide get a numeric suffix. Unshared ids stay unchanged.
+     *
+     * @param array<string, array<string, mixed>> $paths
+     * @return array<string, array<string, mixed>>
+     */
+    private function makeOperationIdsUnique(array $paths): array
+    {
+        $counts = [];
+
+        foreach ($paths as $operations) {
+            foreach ($operations as $operation) {
+                $operationId = $this->operationIdOf($operation);
+                $counts[$operationId] = ($counts[$operationId] ?? 0) + 1;
+            }
+        }
+
+        $used = [];
+
+        foreach ($paths as $path => $operations) {
+            foreach ($operations as $method => $operation) {
+                $operationId = $this->operationIdOf($operation);
+
+                if ($counts[$operationId] > 1) {
+                    $operationId .= ucfirst($method);
+                }
+
+                $candidate = $operationId;
+
+                for ($suffix = 2; isset($used[$candidate]); $suffix += 1) {
+                    $candidate = $operationId . '_' . $suffix;
+                }
+
+                $used[$candidate] = true;
+
+                if (is_array($operation)) {
+                    $operation['operationId'] = $candidate;
+                    $paths[$path][$method] = $operation;
+                }
             }
         }
 
         return $paths;
+    }
+
+    private function operationIdOf(mixed $operation): string
+    {
+        if (is_array($operation) && is_string($operation['operationId'] ?? null)) {
+            return $operation['operationId'];
+        }
+
+        return '';
     }
 
     /**
@@ -125,7 +190,12 @@ final readonly class RouteScanner
 
         $pathValue = $route['path'] ?? '';
         $path = is_string($pathValue) ? $pathValue : '';
-        $parameters = $this->extractPathParameters($path);
+        $parameters = $this->pathParser->pathParameters($path);
+
+        // A GET request has no body: the request DTO's properties are query parameters
+        if ($handlerInfo['requestDto'] && $httpMethod === 'GET') {
+            $parameters = [...$parameters, ...$this->generateQueryParameters($handlerInfo['requestDto'])];
+        }
 
         $operation = [
             'operationId' => $operationId,
@@ -194,38 +264,25 @@ final readonly class RouteScanner
     }
 
     /**
+     * Turn the properties of a request DTO into query parameters
+     *
      * @return array<int, array<string, mixed>>
      */
-    private function extractPathParameters(string $path): array
+    private function generateQueryParameters(string $requestDtoClass): array
     {
-        // Extract path parameters like {id} or {id:[regex]}
-        preg_match_all('/\{([^:}]+)(?::[^}]+)?\}/', $path, $matches);
+        $schema = $this->schemaGenerator->generate($requestDtoClass);
+        $properties = is_array($schema['properties'] ?? null) ? $schema['properties'] : [];
+        $required = is_array($schema['required'] ?? null) ? $schema['required'] : [];
 
         $parameters = [];
 
-        foreach ($matches[1] as $paramName) {
-            $type = 'string';
-            $format = null;
-
-            // Infer type from name
-            if (in_array($paramName, ['id', 'uuid'], true)) {
-                $format = 'uuid';
-            } elseif (str_contains($paramName, '_id') || str_ends_with($paramName, 'Id')) {
-                $type = 'integer';
-            }
-
-            $param = [
-                'name' => $paramName,
-                'in' => 'path',
-                'required' => true,
-                'schema' => ['type' => $type],
+        foreach ($properties as $name => $propertySchema) {
+            $parameters[] = [
+                'name' => (string) $name,
+                'in' => 'query',
+                'required' => in_array($name, $required, true),
+                'schema' => $propertySchema,
             ];
-
-            if ($format) {
-                $param['schema']['format'] = $format;
-            }
-
-            $parameters[] = $param;
         }
 
         return $parameters;
@@ -236,7 +293,7 @@ final readonly class RouteScanner
      */
     private function generateRequestBody(string $requestDtoClass): array
     {
-        $schemaName = $this->schemaGenerator->getSchemaName($requestDtoClass);
+        $schemaName = $this->schemaGenerator->registerSchema($requestDtoClass);
 
         return [
             'required' => true,
@@ -255,8 +312,6 @@ final readonly class RouteScanner
      */
     private function generateResponses(string $responseDtoClass, string $httpMethod): array
     {
-        $schemaName = $this->schemaGenerator->getSchemaName($responseDtoClass);
-
         // Determine success status code based on method
         $successCode = match ($httpMethod) {
             'POST' => 201,
@@ -272,6 +327,7 @@ final readonly class RouteScanner
                 'description' => 'No Content',
             ];
         } else {
+            $schemaName = $this->schemaGenerator->registerSchema($responseDtoClass);
             $responses[$successCode] = [
                 'description' => 'Success',
                 'content' => [

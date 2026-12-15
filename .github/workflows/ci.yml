@@ -54,7 +54,6 @@ jobs:
 
       - name: Run PHPCS
         run: composer cs-check
-        continue-on-error: true  # PHPCS errors are minor formatting issues
 
   coverage:
     name: Code Coverage
@@ -70,6 +69,7 @@ jobs:
           php-version: '8.5.13'
           extensions: mbstring, json
           coverage: xdebug
+          tools: composer:2.11.4
 
       - name: Install dependencies
         run: composer install --prefer-dist --no-interaction --no-progress

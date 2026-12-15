@@ -162,4 +162,25 @@ final class TypeResolverTest extends TestCase
 
         $this->assertTrue($hasRef, 'Union type with classes should generate $ref');
     }
+
+    public function testGenerateArraySchemaMatchesWholeParameterName(): void
+    {
+        $dto = new class ([], []) {
+            /**
+             * @param list<int> $items
+             * @param string[] $item
+             */
+            public function __construct(public array $item, public array $items)
+            {
+            }
+        };
+        $reflection = new ReflectionClass($dto);
+
+        $getSchemaName = static fn (string $class) => $class;
+        $item = $this->resolver->generateArraySchema($reflection->getProperty('item'), $getSchemaName);
+        $items = $this->resolver->generateArraySchema($reflection->getProperty('items'), $getSchemaName);
+
+        $this->assertSame(['type' => 'array', 'items' => ['type' => 'string']], $item);
+        $this->assertSame(['type' => 'array', 'items' => ['type' => 'integer']], $items);
+    }
 }

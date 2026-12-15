@@ -128,11 +128,10 @@ final class DtoSchemaGeneratorTest extends TestCase
         $required = $schema['required'];
         // Has @Assert\NotBlank
         $this->assertContains('name', $required);
-        // No @Assert\NotBlank, just @Assert\Email
-        $this->assertNotContains('email', $required);
-        // No @Assert\NotBlank, just @Assert\Range
-        $this->assertNotContains('age', $required);
-        // Nullable
+        // No @Assert\NotBlank, but a non-nullable constructor parameter without default
+        $this->assertContains('email', $required);
+        $this->assertContains('age', $required);
+        // Nullable with default
         $this->assertNotContains('optional', $required);
     }
 

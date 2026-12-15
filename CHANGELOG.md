@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-15
+
+Major release: the `--version` option is renamed `--api-version`. See [UPGRADE.md](UPGRADE.md).
+
+### Added
+- `dtoPaths` configuration key and `--dto-path` option: the directories scanned for `*Request.php` and `*Response.php` DTOs (default `src`, relative to the working directory).
+- `--no-json` option to skip the JSON file.
+- Query parameters: the properties of the request DTO of a GET handler become query parameters of the operation.
+- `list<Type>` and `Type[]` `@param` notations for typed collections, besides `array<Type>`.
+- `suggest` entry for `symfony/validator`, which is needed for DTOs that use Symfony Validator attributes.
+
+### Changed
+- **BREAKING:** the `--version` option is now `--api-version`, and the `-v` shortcut is gone. `--version`/`-v` clashed with the options of the console application, so `openapi:generate` could not be run from any `Symfony\Component\Console\Application` (`An option with shortcut "v" already exists`).
+- `--output` and `--json` no longer have a built-in default of their own: when they are not given, `outputPath` and `generateJson` of the configuration file are used, then `docs/openapi.yaml` and JSON on. Before, the configuration file values were ignored.
+- Properties that are promoted constructor parameters without default value and not nullable are listed under `required`, with or without `#[Assert\NotBlank]`.
+- Operation ids of a handler that serves several methods or paths are made unique by appending the HTTP method (`thingGet`, `thingPost`), then a numeric suffix if needed. Unshared ids are unchanged.
+- The DTO scan is sorted, so the generated specification is reproducible.
+- Command output no longer contains emojis.
+- `HandlerAnalyzer` is documented as analyzing the `__invoke()` method only.
+
+### Fixed
+- `$ref` to DTOs that were not generated: schemas of nested DTOs and collection items are generated with their parent, and the DTOs of the routes are generated even when they are outside the scanned directories.
+- `DateTimeInterface` implementations were references to a schema that does not exist; they are now `type: string`, `format: date-time`.
+- Route regexes (`{id:\d+}`) were kept in the path keys, which are not valid path templates. The path is `{id}` and the regex is the `pattern` of the path parameter.
+- The JSON file overwrote the YAML file when the output path did not end in `.yaml` (`.yml`, no extension).
+- Write failures (directory not creatable, file not writable, JSON not encodable) were ignored and the command exited with 0. The command now names the cause and exits with a non-zero code. A DTO whose schema cannot be generated also makes the run fail, after all DTOs are reported.
+- `@param` item types matched a longer parameter name that starts with the property name (`$item` matched `$items`).
+- A DTO whose schema generation failed stayed on the processing stack and turned into a `$ref` on the next attempt.
+
 ### Planned
 - Configurable output customization
 - Additional Symfony Validator attributes

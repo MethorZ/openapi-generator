@@ -18,7 +18,9 @@ use ReflectionUnionType;
  *
  * Supports:
  * - Basic PHP types (string, int, float, bool, array)
- * - Nested DTOs (references other DTO classes)
+ * - Nested DTOs (references other DTO classes and generates their schemas as well)
+ * - Dates (DateTimeInterface implementations become string/date-time)
+ * - Required properties derived from the constructor signature
  * - Collections with typed items (array<Type>)
  * - Enums (backed enums with string/int values)
  * - Nullable types (?Type)
@@ -81,6 +83,25 @@ final class DtoSchemaGenerator
         // Add to processing stack
         $this->processingStack[] = $dtoClass;
 
+        try {
+            $schema = $this->buildSchema($dtoClass);
+        } finally {
+            // Also on failure: a class left on the stack would turn into a $ref on the next attempt
+            array_pop($this->processingStack);
+        }
+
+        // Cache the result
+        $this->schemaCache[$dtoClass] = $schema;
+
+        return $schema;
+    }
+
+    /**
+     * @param class-string $dtoClass
+     * @return array<string, mixed>
+     */
+    private function buildSchema(string $dtoClass): array
+    {
         $reflection = new ReflectionClass($dtoClass);
         $properties = [];
         $required = [];
@@ -107,12 +128,6 @@ final class DtoSchemaGenerator
         if (!empty($required)) {
             $schema['required'] = $required;
         }
-
-        // Remove from processing stack
-        array_pop($this->processingStack);
-
-        // Cache the result
-        $this->schemaCache[$dtoClass] = $schema;
 
         return $schema;
     }
@@ -186,6 +201,8 @@ final class DtoSchemaGenerator
             if (enum_exists($phpType)) {
                 // Enum type
                 $schema = $this->typeResolver->generateEnumSchema($phpType);
+            } elseif ($this->typeResolver->isDateTimeType($phpType)) {
+                $schema = $this->typeResolver->generateDateTimeSchema();
             } elseif (class_exists($phpType)) {
                 // Nested DTO or other class
                 $schema = $this->generateNestedDtoSchema($phpType);
@@ -193,7 +210,7 @@ final class DtoSchemaGenerator
                 // Array - check PHPDoc for item type
                 $schema = $this->typeResolver->generateArraySchema(
                     $property,
-                    fn (string $class) => $this->getSchemaName($class),
+                    fn (string $class) => $this->registerSchema($class),
                 );
             } else {
                 // Scalar type
@@ -208,13 +225,16 @@ final class DtoSchemaGenerator
             // Union type - generate oneOf
             $schema = $this->typeResolver->generateUnionTypeSchema(
                 $type,
-                fn (string $class) => $this->getSchemaName($class),
+                fn (string $class) => $this->registerSchema($class),
             );
             $nullable = $type->allowsNull();
         }
 
         // Extract from Symfony Validator attributes
         $this->constraintExtractor->applyConstraints($property, $schema, $required);
+
+        // A promoted constructor parameter without default value must be sent
+        $required = $required || $this->isRequiredByConstructor($property);
 
         // Set nullable flag (for all types including refs)
         if ($nullable) {
@@ -228,6 +248,26 @@ final class DtoSchemaGenerator
     }
 
     /**
+     * Check if the property is a promoted constructor parameter that is neither nullable nor has a default value
+     */
+    private function isRequiredByConstructor(ReflectionProperty $property): bool
+    {
+        $constructor = $property->getDeclaringClass()->getConstructor();
+
+        if ($constructor === null) {
+            return false;
+        }
+
+        foreach ($constructor->getParameters() as $parameter) {
+            if ($parameter->getName() === $property->getName()) {
+                return $parameter->isPromoted() && !$parameter->isDefaultValueAvailable() && !$parameter->allowsNull();
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Generate schema for nested DTO
      *
      * @param class-string $dtoClass
@@ -237,8 +277,21 @@ final class DtoSchemaGenerator
     {
         // Generate reference to the nested DTO
         return [
-            '$ref' => '#/components/schemas/' . $this->getSchemaName($dtoClass),
+            '$ref' => '#/components/schemas/' . $this->registerSchema($dtoClass),
         ];
+    }
+
+    /**
+     * Generate the schema of a DTO (if not done yet) and return its schema name
+     *
+     * Every $ref to the returned name resolves in getAllSchemas(), whether the
+     * DTO is a request or response DTO of a route or nested in another DTO.
+     */
+    public function registerSchema(string $dtoClass): string
+    {
+        $this->generate($dtoClass);
+
+        return $this->getSchemaName($dtoClass);
     }
 
     /**
