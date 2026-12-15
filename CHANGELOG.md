@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-15
+
+### Changed
+
+- Copyright holder in LICENSE is now MethorZ.
+
 ## [2.0.0] - 2026-12-15
 
 Major release: the `--version` option is renamed `--api-version`. See [UPGRADE.md](UPGRADE.md).
